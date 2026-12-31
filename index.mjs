@@ -878,14 +878,9 @@ async function doCheckinOnce(session) {
     }
   }
 
-  const eligibleTargets = targets.filter((t) => t.raw?.eligible !== false)
-  if (!eligibleTargets.length) {
-    return {
-      outcome: "ineligible",
-      message: `发现 ${targets.length} 个活动但账号资格不符（eligible=false）：${targets.map((t) => t.name).slice(0, 3).join("、")}`,
-    }
-  }
-
+  // v1.1 fix: NEVER pre-filter by upstream `eligible` before checking redeem-status.
+  // Upstream flips `eligible` to false for many non-terminal reasons; redeem-status is the ground truth for claimed vs claimable.
+  const eligibleTargets = targets
   // 先查批量状态，缺失项再单查
   const statuses = new Map()
   const ids = eligibleTargets.map((t) => t.id)

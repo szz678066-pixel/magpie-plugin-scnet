@@ -27,6 +27,8 @@ const CLIENT_UA = `scnet-client/${CLIENT_VERSION}`
 const PW_FIELD = "pass" + "word"
 
 const LOGIN_URL = `${WWW}/ac/api/auth/loginDesktopClient.action`
+const LOGIN_TOKEN_URL = `${WWW}/ac/api/auth/loginDesktopClientByToken.action`
+const CONSOLE_MODEL_URL = `${ACX}/llm/api/console/model`
 const CAPTCHA_URL = `${WWW}/ac/api/auth/isNeedCpatcha.action`
 const ACTIVITY_KEY_URL = `${ACX}/llm/api-key/createActivityApiKey`
 const SEND_CODE_URL = `${WWW}/ac/api/auth/sendDesktopClientPhoneCode.action`
@@ -97,33 +99,57 @@ async function rsaEncrypt(plain) {
 
 // ── Cookie 工具 ─────────────────────────────────────────────────────────────
 
+function canonCookieName(name) {
+  const s = String(name || "").trim()
+  if (s.toLowerCase() === "jsessionid") return "jsessionid"
+  if (s.toLowerCase() === "token") return "Token"
+  return s
+}
+
+function validCookiePart(name, value) {
+  return Boolean(name && /^[A-Za-z0-9_.-]+$/.test(name) && typeof value === "string" && value.length < 4096 && !/[;\r\n]/.test(value))
+}
+
+// 保留所有会话 Cookie（不止 jsessionid/Token），保证续期合并后不丢其余 Cookie
 function normalizeCookies(input) {
   if (!input || typeof input !== "object") return undefined
   const out = {}
-  for (const name of ["jsessionid", "Token"]) {
-    const v = input[name]
-    if (typeof v === "string" && v.trim() && v.length < 4096) out[name] = v.trim()
+  for (const [k, raw] of Object.entries(input)) {
+    if (raw === undefined || raw === null) continue
+    const v = String(raw).trim()
+    const canon = canonCookieName(k)
+    if (validCookiePart(canon, v) && v) out[canon] = v
   }
   return Object.keys(out).length ? out : undefined
 }
 
-function pickCookiesFromHeaders(res) {
-  const list = typeof res.headers?.getSetCookie === "function" ? res.headers.getSetCookie() : []
-  const raw = list.length ? list : (res.headers?.get?.("set-cookie") ?? "").split(/,(?=[^;,]+=)/)
+function setCookieEntries(headers) {
+  if (!headers) return []
+  if (typeof headers.getSetCookie === "function") {
+    const list = headers.getSetCookie() || []
+    if (list.length) return list
+  }
+  const single = typeof headers.get === "function" ? headers.get("set-cookie") : ""
+  return single ? String(single).split(/,(?=[^;,]+=)/) : []
+}
+
+function pickAllCookiesFromHeaders(res) {
   const picked = {}
-  for (const item of raw) {
+  for (const item of setCookieEntries(res.headers || res)) {
     const s = String(item || "").trim()
-    if (!s || /max-age\s*=\s*0/i.test(s)) continue
+    if (!s || /max-age\s*=\s*0/i.test(s) || /expires\s*=\s*[^;]*1970/i.test(s)) continue
     const first = s.split(";")[0]
     const eq = first.indexOf("=")
     if (eq <= 0) continue
-    const name = first.slice(0, eq).trim()
+    const name = canonCookieName(first.slice(0, eq))
     const val = first.slice(eq + 1).trim()
-    if (!val) continue
-    const canon = ["jsessionid", "Token"].find((w) => w.toLowerCase() === name.toLowerCase())
-    if (canon) picked[canon] = val
+    if (validCookiePart(name, val) && val) picked[name] = val
   }
   return picked
+}
+
+function pickCookiesFromHeaders(res) {
+  return pickAllCookiesFromHeaders(res)
 }
 
 function parseCookiePairs(cookieStr) {
@@ -133,18 +159,65 @@ function parseCookiePairs(cookieStr) {
     if (eq <= 0) continue
     const k = part.slice(0, eq).trim()
     const v = part.slice(eq + 1).trim()
-    const canon = ["jsessionid", "Token"].find((w) => w.toLowerCase() === k.toLowerCase())
-    if (canon && v) out[canon] = v
+    const canon = canonCookieName(k)
+    if (canon && validCookiePart(canon, v) && v) out[canon] = v
   }
   return out
 }
 
 function cookieHeader(cookies) {
   if (!cookies || typeof cookies !== "object") return ""
-  return ["jsessionid", "Token"]
-    .map((n) => (cookies[n] ? `${n}=${cookies[n]}` : ""))
-    .filter(Boolean)
-    .join("; ")
+  const norm = normalizeCookies(cookies) || {}
+  const ordered = []
+  for (const n of ["jsessionid", "Token"]) {
+    if (norm[n]) ordered.push(`${n}=${norm[n]}`)
+  }
+  for (const [k, v] of Object.entries(norm)) {
+    if (k !== "jsessionid" && k !== "Token") ordered.push(`${k}=${v}`)
+  }
+  return ordered.join("; ")
+}
+
+// 合并 Set-Cookie 与 Cookie 属性：仅更新响应真正下发的 cookie，保留其余旧 Cookie
+function mergeCookieObjects(prev, incoming) {
+  return normalizeCookies({ ...(normalizeCookies(prev) || {}), ...(normalizeCookies(incoming) || {}) }) || {}
+}
+
+// SCNet2API login.go isDesktopToken：只有 creator=ac 或带 expireTime 的 JWT 才是可长效复用的桌面令牌；
+// 20 分钟的 Sugon 会话 JWT 不能当 desktopToken 用。
+function isDesktopToken(token) {
+  const s = String(token || "").trim()
+  if (!s || /\s/.test(s)) return false
+  const parts = s.split(".")
+  if (parts.length !== 3) return false
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1].replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8"))
+    return Boolean(payload && (payload.creator === "ac" || payload.expireTime !== undefined && payload.expireTime !== null))
+  } catch {
+    return false
+  }
+}
+
+// 从登录响应 data 里提取长效 desktopToken（不含短期会话 JWT）
+function extractDesktopTokenFromLogin(data) {
+  if (!data || typeof data !== "object") return ""
+  const direct = String(data.desktopToken || "").trim()
+  if (direct) return direct
+  const jwtAccess = String(data["X-Jwt-Access-Token"] || "").trim()
+  const candidates = [data.token, data.accessToken].map((v) => String(v || "").trim()).filter(Boolean)
+  for (const c of candidates) {
+    if (c !== jwtAccess && isDesktopToken(c)) return c
+  }
+  return ""
+}
+
+function desktopTokenOf(stored) {
+  if (!stored || typeof stored !== "object") return ""
+  const fromMeta = String(stored.metadata?.desktopToken || stored.metadata?.longToken || "").trim()
+  if (fromMeta) return fromMeta
+  const fromRefresh = String(stored.refresh || "").trim()
+  if (fromRefresh && (isDesktopToken(fromRefresh) || !fromRefresh.startsWith("sk-") && fromRefresh.length >= 32 && !fromRefresh.startsWith("eyJ"))) return fromRefresh
+  return ""
 }
 
 function parseCookieInput(raw) {
@@ -174,7 +247,7 @@ function sessionOf(auth) {
     } catch { /* 非 JSON */ }
   }
   if (!cookies.Token && sJwt && !sJwt.startsWith("eyJ")) {
-    // scnet-proxy 旧 session.jwt 里有些存的是 cookie Token，有些存的是网页 JWT（eyJ 开头）
+    // 旧 session.jwt 里有些存的是 cookie Token，有些存的是网页 JWT（eyJ 开头）
     if (!cookies.Token) cookies.Token = sJwt
   }
   const tokenForHeader = cookies.Token || ""
@@ -185,12 +258,17 @@ function sessionOf(auth) {
 }
 
 function sessionToAuthFields(session, key, user = {}) {
-  const cookies = normalizeCookies(session.cookies) || {
+  const baseCookies = {
     ...parseCookiePairs(session.cookie),
-    ...(session.token ? { Token: session.token } : {}),
+    ...(session.cookies && typeof session.cookies === "object" ? session.cookies : {}),
+    ...(session.token && !(session.cookies && session.cookies.Token) ? { Token: session.token } : {}),
   }
+  const cookies = mergeCookieObjects({}, baseCookies)
   const tokenVal = cookies.Token || session.token || ""
   const cookieStr = cookieHeader(cookies) || session.cookie || ""
+  const metadata = { ...(user.metadata || {}) }
+  if (user.desktopToken && !metadata.desktopToken) metadata.desktopToken = user.desktopToken
+  if (!metadata.baseUrl) metadata.baseUrl = BASE
   return {
     type: "success",
     access: key,
@@ -200,7 +278,7 @@ function sessionToAuthFields(session, key, user = {}) {
     ...(user.uid ? { uid: String(user.uid) } : {}),
     accountId: String(user.accountId || user.uid || "scnet"),
     ...(tokenVal || cookieStr ? { session: JSON.stringify({ jwt: tokenVal, cookie: cookieStr }) } : {}),
-    ...(user.metadata ? { metadata: user.metadata } : {}),
+    metadata,
   }
 }
 
@@ -255,7 +333,8 @@ async function rawFetch(url, { method = "GET", cookies, headers: extra = {}, bod
   if (token && !headers.Token) headers.Token = token
   let payload
   if (body !== undefined) {
-    headers["Content-Type"] = "application/json"
+    const hasCt = Object.keys(headers).some((k) => k.toLowerCase() === "content-type")
+    if (!hasCt) headers["Content-Type"] = "application/json"
     payload = typeof body === "string" ? body : JSON.stringify(body)
   }
   const res = await fetch(url, {
@@ -277,17 +356,19 @@ class AcxError extends Error {
     this.status = status
     this.code = code
     this.reason = reason
-    if (reason === "expired") this.signIn = "expired"
+    // 只有明确会话失效才给 expired；429/403 WAF/5xx/一般拒绝一律 kept，避免误判掉登录
+    this.signIn = reason === "expired" ? "expired" : "kept"
   }
 }
 
 function isSuccessCode(code) {
-  return code === 0 || code === 200 || code === "0" || code === "200"
+  return code === 0 || code === 200 || code === "0" || code === "200" || code === "000000"
 }
 
 function isExpiredCode(code) {
   const s = String(code ?? "")
-  return s === "401" || s === "40101" || s === "401001" || s === "API010401"
+  // SCNet2API client.go：平台面 code=401 或 1015 视为未登录
+  return s === "401" || s === "1015" || s === "40101" || s === "401001" || s === "API010401"
 }
 
 async function acx(session, path, body, method = "POST") {
@@ -298,7 +379,7 @@ async function acx(session, path, body, method = "POST") {
   if (r.status === 401 || isExpiredCode(r.json?.code)) {
     throw new AcxError("平台登录会话已过期（401）", { status: 401, code: String(r.json?.code ?? 401), reason: "expired" })
   }
-  if (r.status === 429 || r.status >= 500) {
+  if (r.status === 429 || r.status === 403 || r.status >= 500) {
     throw new AcxError(`平台服务暂时不可用（HTTP ${r.status}）`, { status: r.status, reason: "server" })
   }
   if (!r.json || typeof r.json !== "object" || !isSuccessCode(r.json.code)) {
@@ -313,23 +394,71 @@ async function acx(session, path, body, method = "POST") {
 
 const memKeyCache = new Map()
 
+function extractApiKeyValue(data) {
+  if (typeof data === "string" && data.trim().startsWith("sk-")) return data.trim()
+  if (!data || typeof data !== "object") return ""
+  for (const k of ["apiKey", "apikey", "key", "secret", "token"]) {
+    const v = data[k]
+    if (typeof v === "string" && v.trim().startsWith("sk-")) return v.trim()
+  }
+  if (data.data !== undefined) return extractApiKeyValue(data.data)
+  return ""
+}
+
+// SCNet2API keys.go / Vist233 login.mjs：活动 Key 返回 API010010（活动额度不可用）时，
+// 回退到团队标准客户端 Key（scnet-client-member-<userId>），避免直接掉线。
+async function standardClientKeyFallback(session) {
+  const rows = await acx(session, "/user/users/cluster-user-detail", undefined, "GET")
+  const arr = Array.isArray(rows) ? rows : Array.isArray(rows?.list) ? rows.list : []
+  const leader = arr.find((r) => String(r?.memberType || "").toLowerCase() === "leader") || arr[0]
+  const detail = leader?.accountDetail || {}
+  const accountId = String(leader?.accountId || detail.id || "")
+  const groupId = String(leader?.groupId || "")
+  const createUser = String(leader?.userId || "")
+  if (!accountId || !groupId || !createUser) throw new AcxError("标准 Key 回退失败：团队账户信息不完整", { code: "API010010", reason: "rejected" })
+  try { await acx(session, `/llm/account/config/status?accountId=${encodeURIComponent(accountId)}`, undefined, "GET") } catch {}
+  try { await acx(session, `/llm/account/config/authorize?accountId=${encodeURIComponent(accountId)}`, undefined, "POST") } catch {}
+  const keyName = `scnet-client-member-${createUser}`
+  const q = await acx(session, "/llm/api-key/query", { createUser, accountId, groupId, serviceType: "model", page: 1, size: 100 })
+  const records = Array.isArray(q?.records) ? q.records : Array.isArray(q) ? q : Array.isArray(q?.data) ? q.data : []
+  const found = records.find((r) => String(r?.apiKeyName || "") === keyName && String(r?.accountId || "") === accountId && String(r?.keyStatus ?? "100") === "100" && r?.id)
+  if (found) {
+    const d = await acx(session, `/llm/api-key/detail?id=${encodeURIComponent(String(found.id))}`, undefined, "GET")
+    const k = extractApiKeyValue(d)
+    if (k && !k.includes("*")) return { key: k, baseUrl: BASE }
+  }
+  const created = await acx(session, "/llm/api-key/create", { createUser, apiKeyName: keyName, serviceTypes: ["model"], accessibleModelScope: "ALL", groupId, accountId })
+  const k = extractApiKeyValue(created)
+  if (!k) throw new AcxError("标准 Key 回退失败：未返回 sk- Key", { code: "API010010", reason: "rejected" })
+  return { key: k, baseUrl: typeof created?.baseUrl === "string" ? created.baseUrl : BASE }
+}
+
 async function activityApiKeyUncached(session) {
   try {
     const data = await acx(session, "/llm/api-key/createActivityApiKey", {})
-    const key = typeof data === "string" ? data : data?.apiKey
-    if (typeof key === "string" && key.startsWith("sk-")) {
+    const key = extractApiKeyValue(data)
+    if (key) {
       return { key, baseUrl: typeof data?.baseUrl === "string" ? data.baseUrl : BASE }
     }
-    throw new AcxError(`换活动 API Key 失败：响应未包含 sk- Key`, { reason: "rejected" })
+    // data 无 sk- Key 时也尝试标准 Key 回退
+    return await standardClientKeyFallback(session)
   } catch (e) {
+    if (e?.reason === "expired" || e?.signIn === "expired") throw e
+    if (String(e?.code || "") === "API010010") {
+      try {
+        return await standardClientKeyFallback(session)
+      } catch (fe) {
+        if (fe?.reason === "expired") throw fe
+      }
+    }
     // 新账号「模型服务尚未开通」→ 自动开通一次再重试（只重试一次）
     if (e?.reason === "rejected" && /尚未开通|not\s*(been\s*)?(opened|enabled|activated)/i.test(String(e.message))) {
       const accountId = await resolveAccountId(session).catch(() => "")
       if (accountId) {
         try { await acx(session, "/llm/account/config/authorize", { accountId }) } catch {}
         const data = await acx(session, "/llm/api-key/createActivityApiKey", {})
-        const key = typeof data === "string" ? data : data?.apiKey
-        if (typeof key === "string" && key.startsWith("sk-")) {
+        const key = extractApiKeyValue(data)
+        if (key) {
           return { key, baseUrl: typeof data?.baseUrl === "string" ? data.baseUrl : BASE }
         }
       }
@@ -376,36 +505,188 @@ async function ensureApiKeyForSession(session, { force = false } = {}) {
 
 // ── 会话续期 ────────────────────────────────────────────────────────────────
 
-async function refreshSessionCookies(session) {
-  if (!session?.cookie && !session?.token) {
-    throw new AcxError("缺少网页会话 Cookie，无法续期", { reason: "expired" })
+function extractSessionInfo(data) {
+  const uid = String(data?.userId ?? data?.id ?? "")
+  const accountId = String(data?.mobilephoneNum || data?.mobile || userAccountLabel(data) || uid)
+  const dt = extractDesktopTokenFromLogin(data)
+  return { uid, accountId, desktopToken: dt }
+}
+
+// SCNet2API client.go LoginToken：POST form { desktopToken, sensors_anon_id }，
+// 请求头 Content-Type: application/x-www-form-urlencoded; charset=UTF-8, source: Electron, version, User-Agent: scnet-client/...
+// 响应 Set-Cookie: Token=<uuid>; jsessionid=...，data 里可能带新的长效 token（creator=ac）。
+async function loginByDesktopToken(desktopToken, prevCookies) {
+  const dt = String(desktopToken || "").trim()
+  if (!dt) throw new AcxError("缺少 desktopToken", { reason: "expired" })
+  const r = await rawFetch(LOGIN_TOKEN_URL, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+      "user-agent": CLIENT_UA,
+      source: "Electron",
+      version: CLIENT_VERSION,
+      Origin: WWW,
+      Referer: `${WWW}/`,
+      ...(prevCookies && Object.keys(prevCookies).length ? { Cookie: cookieHeader(prevCookies) } : {}),
+    },
+    body: new URLSearchParams({ desktopToken: dt, sensors_anon_id: "" }).toString(),
+    timeoutMs: 20000,
+  })
+  const body = r.json
+  if (r.status === 401 || isExpiredCode(body?.code)) {
+    throw new AcxError("desktopToken 登录会话失效（401）", { status: 401, code: String(body?.code ?? 401), reason: "expired" })
   }
-  const ckObj = normalizeCookies(session.cookies) || session.cookies || {}
-  const headers = {}
-  if (session.cookie) headers.Cookie = session.cookie
-  if (session.token) headers.Token = session.token
-  const r = await rawFetch(USER_INFO_URL, { method: "GET", headers, timeoutMs: 20000 })
-  if (r.status === 401 || isExpiredCode(r.json?.code)) {
-    throw new AcxError("SCNet 会话已失效（401），请重新登录", { status: 401, reason: "expired" })
+  if (r.status === 429 || r.status === 403 || r.status >= 500) {
+    throw new AcxError(`desktopToken 换票服务暂不可用（HTTP ${r.status}）`, { status: r.status, reason: "server" })
   }
-  if (r.status === 429 || r.status >= 500) {
-    throw new AcxError(`SCNet 续期服务暂时不可用（HTTP ${r.status}），稍后重试`, { status: r.status, reason: "server" })
+  const code = body?.code
+  if (!r.ok || !body || typeof body !== "object" || code !== undefined && code !== null && String(code) !== "" && !isSuccessCode(code)) {
+    const msg = String(body?.msg || body?.message || r.text?.slice(0, 120) || `HTTP ${r.status}`)
+    const expired = r.status === 401 || isExpiredCode(code) || /未登录|登录[^，。]{0,4}失效|登录[^，。]{0,4}过期|请先登录|会话[^，。]{0,4}(过期|失效)|token.*(无效|失效|过期)|凭证.*(无效|失效|过期)/i.test(msg)
+    throw new AcxError(`desktopToken 换票未通过：${msg}`, { status: r.status, code: String(code ?? ""), reason: expired ? "expired" : "rejected" })
   }
-  const merged = normalizeCookies({ ...ckObj, ...r.setCookies }) || {}
-  const data = r.json?.data
-  const msg = String(r.json?.msg || r.json?.message || "")
-  if (!r.ok || (r.json && r.json.code !== undefined && !isSuccessCode(r.json.code)) || !data || data.id === undefined) {
-    if (/未登录|登录已失效|登录过期|请先登录|会话/i.test(msg)) {
-      throw new AcxError(`SCNet 会话已失效：${msg}`, { reason: "expired" })
-    }
-    throw new AcxError(`SCNet 会话续期未通过：${msg || `HTTP ${r.status}`}`, { status: r.status, reason: r.status === 403 ? "expired" : "rejected" })
+  const merged = mergeCookieObjects(prevCookies, r.setCookies)
+  const data = body.data && typeof body.data === "object" ? body.data : {}
+  const rawToken = String(data["X-Jwt-Access-Token"] || data.token || data.accessToken || "").trim()
+  if (!merged.Token && rawToken && !rawToken.startsWith("eyJ")) merged.Token = rawToken
+  if (!merged.Token && !merged.jsessionid) {
+    throw new AcxError("desktopToken 换票响应未下发会话 Cookie", { status: r.status, reason: "rejected" })
   }
   const cookieStr = cookieHeader(merged)
-  const newSession = { jwt: merged.Token || session.token, token: merged.Token || session.token, cookie: cookieStr, cookies: merged }
+  const nextDesktopToken = extractDesktopTokenFromLogin(data) || dt
+  const newSession = { jwt: merged.Token || rawToken || nextDesktopToken, token: merged.Token || "", cookie: cookieStr, cookies: merged }
   const { key, baseUrl } = await ensureApiKeyForSession(newSession, { force: true })
-  const uid = String(data.id ?? data.userId ?? "")
-  const accountId = String(data.mobilephoneNum || data.mobile || userAccountLabel(data) || uid)
-  return { session: newSession, cookies: merged, key, baseUrl, uid, accountId, raw: data }
+  const info = extractSessionInfo(data)
+  return { session: newSession, cookies: merged, key, baseUrl, uid: info.uid, accountId: info.accountId, desktopToken: nextDesktopToken, raw: data }
+}
+
+async function refreshSessionCookies(session) {
+  if (!session?.cookie && !session?.token && !session?.cookies?.Token) {
+    throw new AcxError("缺少网页会话 Cookie，无法续期", { reason: "expired" })
+  }
+  const ckObj = normalizeCookies(session.cookies) || parseCookiePairs(session.cookie) || {}
+  const ckStr = cookieHeader(ckObj) || session.cookie || ""
+  const tokenVal = ckObj.Token || session.token || ""
+  const headers = {}
+  if (ckStr) headers.Cookie = ckStr
+  if (tokenVal) headers.Token = tokenVal
+  const r = await rawFetch(USER_INFO_URL, { method: "GET", headers, timeoutMs: 20000 })
+  if (r.status === 401 || isExpiredCode(r.json?.code)) {
+    throw new AcxError("SCNet 会话已失效（401），请重新登录", { status: 401, code: String(r.json?.code ?? 401), reason: "expired" })
+  }
+  if (r.status === 429 || r.status === 403 || r.status >= 500) {
+    throw new AcxError(`SCNet 续期服务暂时不可用（HTTP ${r.status}），稍后重试`, { status: r.status, reason: "server" })
+  }
+  const merged = mergeCookieObjects(ckObj, r.setCookies)
+  const data = r.json?.data
+  const msg = String(r.json?.msg || r.json?.message || "")
+  if (!r.ok || (r.json && r.json.code !== undefined && !isSuccessCode(r.json.code)) || !data || typeof data !== "object" || data.id === undefined && data.userId === undefined && !merged.Token) {
+    if (/未登录|登录已失效|登录过期|请先登录|会话已过期/i.test(msg)) {
+      throw new AcxError(`SCNet 会话已失效：${msg}`, { reason: "expired" })
+    }
+    // 只有明确 401 / 未登录文案才是 expired；403 WAF / 业务拦截一律非 expired
+    throw new AcxError(`SCNet 会话续期未通过：${msg || `HTTP ${r.status}`}`, { status: r.status, reason: "rejected" })
+  }
+  const cookieStr = cookieHeader(merged)
+  const newSession = { jwt: merged.Token || tokenVal, token: merged.Token || tokenVal, cookie: cookieStr, cookies: merged }
+  const { key, baseUrl } = await ensureApiKeyForSession(newSession, { force: true })
+  const info = extractSessionInfo(data)
+  return { session: newSession, cookies: merged, key, baseUrl, uid: info.uid, accountId: info.accountId || String(merged.Token || ""), desktopToken: info.desktopToken, raw: data }
+}
+
+// 多级续期回退（单飞：同一 cookie/desktopToken 并发只跑一次）：
+//   1) 有可用 Cookie → 先 current-user-info 续会话并换新 sk- Key；
+//      若明确过期（401/未登录码）或一般被拒，且存在 desktopToken → 回退 loginDesktopClientByToken 换全新 Cookie + Key。
+//   2) 无可用 Cookie 但有 desktopToken（stored.refresh 或 metadata.desktopToken）→ 直接 loginDesktopClientByToken。
+//   3) 全部失败：只有明确会话失效才抛 signIn:"expired"；429/403(WAF)/5xx/其他瞬时错误返回 {...stored, signIn:"kept"} 保留原登录态。
+const refreshInFlight = new Map()
+
+function isServerOrTransient(e) {
+  if (!e) return false
+  const st = Number(e.status || 0)
+  return e.reason === "server" || e.reason === "network" || st === 429 || st === 403 || st >= 500
+}
+
+async function refreshAuthSmart(stored) {
+  if (!stored || typeof stored !== "object") return undefined
+  const session = sessionOf(stored)
+  const hasCookies = Boolean(session && (session.cookies?.Token || session.cookies?.jsessionid || session.cookie || session.token))
+  const desktopToken = desktopTokenOf(stored)
+  const key = sha256Hex(`${desktopToken}|${session?.cookie || ""}|${stored.access || ""}`).slice(0, 32)
+  if (refreshInFlight.has(key)) return refreshInFlight.get(key)
+  const run = (async () => {
+    const errors = []
+    let sawExpired = false
+    if (hasCookies) {
+      try {
+        const fresh = await refreshSessionCookies(session)
+        const mergedCookies = mergeCookieObjects(stored.cookies, fresh.cookies)
+        const nextDesktopToken = fresh.desktopToken || desktopToken
+        return {
+          ...stored,
+          type: "oauth",
+          access: fresh.key,
+          refresh: "",
+          expires: Date.now() + KEY_TTL_MS,
+          cookies: mergedCookies,
+          session: JSON.stringify({ jwt: mergedCookies.Token || "", cookie: cookieHeader(mergedCookies) }),
+          ...(stored.uid || fresh.uid ? { uid: String(stored.uid || fresh.uid) } : {}),
+          accountId: fresh.accountId || stored.accountId || fresh.uid || "scnet",
+          metadata: { ...(stored.metadata || {}), baseUrl: fresh.baseUrl || BASE, ...(nextDesktopToken ? { desktopToken: nextDesktopToken } : {}) },
+          signIn: "kept",
+        }
+      } catch (e) {
+        errors.push(e)
+        if (e?.reason === "expired" || e?.signIn === "expired") sawExpired = true
+      }
+    }
+    if (desktopToken) {
+      try {
+        const fresh = await loginByDesktopToken(desktopToken, stored.cookies || session?.cookies)
+        const mergedCookies = mergeCookieObjects(stored.cookies, fresh.cookies)
+        return {
+          ...stored,
+          type: "oauth",
+          access: fresh.key,
+          refresh: "",
+          expires: Date.now() + KEY_TTL_MS,
+          cookies: mergedCookies,
+          session: JSON.stringify({ jwt: mergedCookies.Token || "", cookie: cookieHeader(mergedCookies) }),
+          ...(stored.uid || fresh.uid ? { uid: String(stored.uid || fresh.uid) } : {}),
+          accountId: fresh.accountId || stored.accountId || fresh.uid || "scnet",
+          metadata: { ...(stored.metadata || {}), baseUrl: fresh.baseUrl || BASE, desktopToken: fresh.desktopToken || desktopToken },
+          signIn: "kept",
+        }
+      } catch (e) {
+        errors.push(e)
+        if (e?.reason === "expired" || e?.signIn === "expired") sawExpired = true
+      }
+    }
+    // 没有任何凭证时
+    if (!hasCookies && !desktopToken) {
+      if (stored.type === "api") return stored
+      if (String(stored.access || stored.key || "").startsWith("sk-")) {
+        return { ...stored, expires: Date.now() + KEY_TTL_MS }
+      }
+      throw new AcxError("缺少网页会话 Cookie 与 desktopToken，无法续期", { reason: "expired" })
+    }
+    const transient = errors.some(isServerOrTransient) || errors.some((e) => !e || e.reason !== "expired" && e.signIn !== "expired")
+    if (!transient && sawExpired) {
+      const last = errors[errors.length - 1]
+      throw new AcxError(`SCNet 登录态已过期，Cookie 与 desktopToken 续期均失败：${String(last?.message || "").slice(0, 160)}`, { status: 401, reason: "expired" })
+    }
+    // 瞬时/风控/网络/未分类错误：抛带 signIn:"kept" 的错误（保持原有抛错风格），不覆盖原凭证、不误判 expired
+    const lastErr = errors.find((e) => isServerOrTransient(e)) || errors[errors.length - 1]
+    const kept = new AcxError(`SCNet 会话续期暂时未完成（保留登录态稍后重试）：${String(lastErr?.message || "未知错误").slice(0, 160)}`, { status: Number(lastErr?.status || 0), reason: lastErr?.reason || "server" })
+    kept.signIn = "kept"
+    throw kept
+  })()
+  refreshInFlight.set(key, run)
+  try {
+    return await run
+  } finally {
+    refreshInFlight.delete(key)
+  }
 }
 
 function userAccountLabel(data) {
@@ -448,12 +729,12 @@ async function loginBySmsCode(phone, code, cookieStr) {
 }
 
 async function postFormLogin(url, fields, cookieStr = "", label = "登录") {
-  const headers = { "content-type": "application/x-www-form-urlencoded", "user-agent": CLIENT_UA, version: CLIENT_VERSION, source: "Electron" }
+  const headers = { "content-type": "application/x-www-form-urlencoded; charset=UTF-8", "user-agent": CLIENT_UA, version: CLIENT_VERSION, source: "Electron" }
   if (cookieStr) headers.Cookie = cookieStr
   const r = await fetch(url, {
     method: "POST",
     headers,
-    body: new URLSearchParams(fields),
+    body: new URLSearchParams(fields).toString(),
     signal: AbortSignal.timeout(20000),
   })
   const text = await r.text()
@@ -463,18 +744,18 @@ async function postFormLogin(url, fields, cookieStr = "", label = "登录") {
     throw new Error(`${label}失败：${body?.msg || body?.message || text.slice(0, 120) || `HTTP ${r.status}`}`)
   }
   const setCookies = pickCookiesFromHeaders(r)
-  const merged = normalizeCookies({ ...parseCookiePairs(cookieStr), ...setCookies }) || {}
-  const cookie = cookieHeader(merged)
-  const data = body?.data || {}
-  const jwt = String(data["X-Jwt-Access-Token"] || data.token || data.desktopToken || "").trim()
+  const merged = mergeCookieObjects(parseCookiePairs(cookieStr), setCookies)
+  const data = body?.data && typeof body.data === "object" ? body.data : {}
+  const jwt = String(data["X-Jwt-Access-Token"] || data.token || data.accessToken || "").trim()
   // 若平台在 data 里给了 Token 但 Set-Cookie 没给，补进 cookies.Token
   if (!merged.Token && jwt && !jwt.startsWith("eyJ")) merged.Token = jwt
   const finalCookie = cookieHeader(merged)
   if (!finalCookie && !jwt) throw new Error(`${label}成功但没有拿到会话 Cookie`)
-  const session = { jwt: merged.Token || jwt, token: merged.Token || "", cookie: finalCookie || cookieStr, cookies: merged }
+  const session = { jwt: merged.Token || jwt, token: merged.Token || "", cookie: finalCookie, cookies: merged }
   const uid = String(data.id ?? data.userId ?? "")
+  const desktopToken = extractDesktopTokenFromLogin(data)
   const { key } = await activityApiKeyUncached(session)
-  return { session, uid, key, raw: data }
+  return { session, uid, key, desktopToken, raw: data }
 }
 
 async function loginByPassword(username, plainPwd) {
@@ -484,15 +765,19 @@ async function loginByPassword(username, plainPwd) {
   const encrypted = await rsaEncrypt(plainPwd)
   const r = await fetch(LOGIN_URL, {
     method: "POST",
-    headers: { "content-type": "application/x-www-form-urlencoded", "user-agent": CLIENT_UA, version: CLIENT_VERSION, source: "Electron" },
+    headers: { "content-type": "application/x-www-form-urlencoded; charset=UTF-8", "user-agent": CLIENT_UA, version: CLIENT_VERSION, source: "Electron" },
     body: new URLSearchParams({
       username,
       [PW_FIELD]: encrypted,
       captcha: "",
       captchaKey: "",
       encrypted: "true",
+      type: "userNameLogin",
+      isSevenDaysValidity: "true",
+      automatic: "true",
+      sensors_anon_id: "",
       ph: "1",
-    }),
+    }).toString(),
     signal: AbortSignal.timeout(20000),
   })
   const text = await r.text()
@@ -505,13 +790,17 @@ async function loginByPassword(username, plainPwd) {
     }
     throw new Error(`账号密码登录失败：${msg || text.slice(0, 120) || `HTTP ${r.status}`}`)
   }
-  const cookies = normalizeCookies(pickCookiesFromHeaders(r))
-  if (!cookies) throw new Error("密码登录成功但响应未返回会话 Cookie（Set-Cookie）")
-  const session = { jwt: cookies.Token || "", token: cookies.Token || "", cookie: cookieHeader(cookies), cookies }
-  const data = body?.data || {}
+  const setCookies = pickCookiesFromHeaders(r)
+  const data = body?.data && typeof body.data === "object" ? body.data : {}
+  const cookies = normalizeCookies(setCookies) || {}
+  const rawToken = String(data["X-Jwt-Access-Token"] || data.token || data.accessToken || "").trim()
+  if (!cookies.Token && rawToken && !rawToken.startsWith("eyJ")) cookies.Token = rawToken
+  if (!cookies.Token && !cookies.jsessionid) throw new Error("密码登录成功但响应未返回会话 Cookie（Set-Cookie）")
+  const session = { jwt: cookies.Token || rawToken, token: cookies.Token || "", cookie: cookieHeader(cookies), cookies }
   const uid = String(data.id ?? data.userId ?? "")
+  const desktopToken = extractDesktopTokenFromLogin(data)
   const { key } = await activityApiKeyUncached(session)
-  return { session, uid, key, raw: data }
+  return { session, uid, key, desktopToken, raw: data }
 }
 
 // ── 一键导入本机已有 SCNet 会话（只读） ─────────────────────────────────────
@@ -550,28 +839,63 @@ function findClientKeyFile() {
   return creds.sort((a, b) => b.mtime - a.mtime)[0] || null
 }
 
+// 只读桌面客户端 config.json 的 accessToken（桌面端长效 desktopToken），不修改任何客户端文件
+function findDesktopClientToken() {
+  const dirs = [
+    process.env.SCNET_CLIENT_CONFIG_DIR,
+    process.env.APPDATA ? join(process.env.APPDATA, "scnet-client") : "",
+    join(homedir(), "AppData", "Roaming", "scnet-client"),
+    join(homedir(), ".config", "scnet-client"),
+    process.env.SCNET_AGENT_DIR ? join(process.env.SCNET_AGENT_DIR, "..") : "",
+  ].filter(Boolean)
+  for (const d of dirs) {
+    try {
+      const p = join(d, "config.json")
+      if (!existsSync(p)) continue
+      const cfg = JSON.parse(readFileSync(p, "utf8"))
+      const t = String(cfg?.accessToken || cfg?.desktopToken || "").trim()
+      if (t && isDesktopToken(t)) return t
+    } catch { /* 跳过不可读或格式不符 */ }
+  }
+  return ""
+}
+
 async function importLocalSession() {
   const hit = findMagpieScnetSlot()
+  const clientDesktopToken = findDesktopClientToken()
   if (hit) {
     const a = hit.auth
-    let session = sessionOf(a)
+    const session = sessionOf(a)
     let key = String(a.access || a.key || "").trim()
     if (!key.startsWith("sk-") && session) {
       key = (await ensureApiKeyForSession(session)).key
     }
     if (key.startsWith("sk-")) {
-      const cookies = normalizeCookies(a.cookies) || normalizeCookies(session?.cookies) || undefined
+      const cookies = normalizeCookies(a.cookies) || normalizeCookies(session?.cookies) || {}
       const uid = String(a.uid || a.metadata?.userId || "")
-      return sessionToAuthFields(session || { cookies: cookies || {}, cookie: cookieHeader(cookies), token: cookies?.Token || "" }, key, {
+      const desktopToken = String(a.metadata?.desktopToken || "").trim() || (isDesktopToken(a.refresh || "") ? a.refresh : "") || clientDesktopToken
+      return sessionToAuthFields(session || { cookies, cookie: cookieHeader(cookies), token: cookies.Token || "" }, key, {
         uid,
         accountId: a.accountId || uid || "scnet-imported",
-        metadata: a.metadata && typeof a.metadata === "object" ? { ...a.metadata, importedFrom: hit.slot } : { baseUrl: BASE, importedFrom: hit.slot },
+        desktopToken,
+        metadata: { ...(a.metadata && typeof a.metadata === "object" ? a.metadata : {}), baseUrl: a.metadata?.baseUrl || BASE, importedFrom: hit.slot, ...(desktopToken ? { desktopToken } : {}) },
       })
     }
   }
+  if (clientDesktopToken) {
+    try {
+      const fresh = await loginByDesktopToken(clientDesktopToken)
+      return sessionToAuthFields(fresh.session, fresh.key, {
+        uid: fresh.uid,
+        accountId: fresh.accountId || fresh.uid || "scnet-client",
+        desktopToken: fresh.desktopToken,
+        metadata: { baseUrl: fresh.baseUrl || BASE, importedFrom: "scnet-client-config" },
+      })
+    } catch { /* 回退纯 Key */ }
+  }
   const localKey = findClientKeyFile()
   if (localKey) {
-    return { type: "success", key: localKey.key, metadata: { baseUrl: BASE, importedFrom: "sclaw-client" } }
+    return { type: "success", key: localKey.key, metadata: { baseUrl: BASE, importedFrom: "sclaw-client", ...(clientDesktopToken ? { desktopToken: clientDesktopToken } : {}) } }
   }
   throw new Error("本机未找到可导入的 SCNet 槽位（plugin-auth.json 中的 scnet / scnet#*）或客户端凭据（~/.sclaw/agent/scnet-credentials/）")
 }
@@ -711,6 +1035,7 @@ function barOf(name, left, total, expire) {
 function accountIdFromAny(data) {
   if (!data) return ""
   if (typeof data === "string") return ""
+  if (Array.isArray(data)) return data.length ? accountIdFromAny(data[0]) : ""
   if (data.accountId !== undefined && data.accountId !== null && String(data.accountId).trim()) return String(data.accountId).trim()
   for (const key of ["list", "records", "rows"]) {
     if (Array.isArray(data[key]) && data[key].length) {
@@ -745,6 +1070,30 @@ async function resolveAccountId(session) {
   return id
 }
 
+// 活动列表里的 eligibilityReason / msg 可判断账号是否被未实名拦截（参考 dsh-scnet-connect scnet-benefits.js:189）
+async function detectRealNameStatus(session) {
+  try {
+    const data = await acx(session, "/operation/market/activity/published/list", {
+      activityName: "",
+      activityType: "clientActivity",
+      createBy: "",
+      endTime: "",
+      page: 1,
+      size: 20,
+      startTime: "",
+      status: "enable",
+      timeType: "activityTime",
+    })
+    const records = Array.isArray(data?.records) ? data.records : Array.isArray(data?.list) ? data.list : Array.isArray(data) ? data : []
+    const blob = records.map((r) => `${r?.eligibilityReason || ""} ${r?.reason || ""} ${r?.msg || ""}`).join(" ")
+    if (/MARKET050065|实名认证|实名验证|请先实名|完成实名|未实名/i.test(blob)) return { needsRealName: true }
+    if (records.some((r) => r?.eligible === true)) return { needsRealName: false, hasEligibleActivity: true }
+    return { needsRealName: false }
+  } catch {
+    return { needsRealName: false, unknown: true }
+  }
+}
+
 async function queryUsage(session, auth) {
   const accountId = (await resolveAccountId(session)) || String(auth?.accountId || "")
   const data = await acx(session, "/charge/account/llmapi/resource/list/statistics", { accountId })
@@ -763,7 +1112,13 @@ async function queryUsage(session, auth) {
     if (exp > cur.expire) cur.expire = exp
     byModel.set(name, cur)
   }
-  if (!byModel.size) return { windows: [], error: "账号下暂无生效中的免费额度包", signIn: "kept" }
+  if (!byModel.size) {
+    const rn = await detectRealNameStatus(session)
+    const msg = rn.needsRealName
+      ? "当前账号暂无生效免费额度包，且未完成实名认证（领取活动额度会被 MARKET050065 拦截）：请先到 scnet.cn 完成实名认证，再回到账号卡片点击「签到」领取免费额度"
+      : "当前账号暂无生效免费额度包（可能未实名认证或需先领取活动额度）：可在账号卡片点击「签到」尝试领取；若签到提示 MARKET050065 / 未实名，请先到 scnet.cn 完成实名认证"
+    return { balance: "暂无生效免费额度包", error: msg, windows: [], signIn: "kept" }
+  }
   let totalAll = 0
   let leftAll = 0
   let earliest = ""
@@ -1070,6 +1425,34 @@ async function platformModels(baseUrl, key) {
   return (d?.data ?? []).map((m) => m.id).filter(Boolean)
 }
 
+// SCNet2API catalog.go FetchModels：平台面 GET /acx/llm/api/console/model，筛选 LLM 类型并读取 priceLabel=maxToken 等元数据
+async function consoleModels(session) {
+  if (!session || !session.cookie && !session.token) return {}
+  const data = await acx(session, "/llm/api/console/model", undefined, "GET")
+  const rows = Array.isArray(data) ? data : Array.isArray(data?.data) ? data.data : Array.isArray(data?.records) ? data.records : Array.isArray(data?.list) ? data.list : []
+  const out = {}
+  for (const r of rows) {
+    if (r?.modelType && String(r.modelType).toUpperCase() !== "LLM") continue
+    const id = String(r?.modelName || r?.id || "").trim()
+    if (!id || r?.disabled || String(r?.visibility) === "0") continue
+    const input = ["text"]
+    const mods = Array.isArray(r?.modalities?.input) ? r.modalities.input : []
+    if (mods.some((m) => String(m).toLowerCase() === "image")) input.push("image")
+    const maxK = Number(r?.maxToken || 0)
+    const tags = Array.isArray(r?.tags) ? r.tags.map((t) => String(t?.code || t || "")) : []
+    out[id] = {
+      name: String(r?.displayName || id),
+      context: maxK > 0 ? maxK * 1024 : 1048576,
+      output: 131072,
+      reasoning: tags.some((t) => /deep_reasoning/i.test(t)) || undefined,
+      tool_call: true,
+      input,
+      priceLabel: r?.priceLabel ? String(r.priceLabel).toLowerCase() : undefined,
+    }
+  }
+  return out
+}
+
 async function apiKeyForAuth(auth) {
   if (!auth || typeof auth !== "object") return null
   const metaBase = typeof auth.metadata?.baseUrl === "string" ? auth.metadata.baseUrl.replace(/\/+$/, "") : ""
@@ -1105,7 +1488,7 @@ export const SCNetPlugin = async ({ client } = {}) => {
     try {
       auth = typeof getAuth === "function" ? await getAuth() : getAuth
     } catch (e) {
-      return { outcome: "failed", message: `读取登录态失败：${e?.message || e}` }
+      return { outcome: "failed", message: `读取登录态失败：${e?.message || e}`, signIn: "kept" }
     }
     const session = sessionOf(auth)
     if (!session || (!session.cookie && !session.token)) {
@@ -1120,31 +1503,31 @@ export const SCNetPlugin = async ({ client } = {}) => {
           if (e?.reason === "expired" || e?.signIn === "expired" || e?.status === 401) {
             if (!retried) {
               try {
-                const refreshed = await refreshSessionCookies(session)
-                // 重试时用续期后的新会话跑一遍
-                const retrySession = refreshed.session
+                const refreshed = await refreshAuthSmart(auth)
+                const retrySession = sessionOf(refreshed)
+                if (!retrySession) return { outcome: "failed", message: "续期后未取得可用会话 Cookie", signIn: "kept" }
                 try {
                   return await doCheckinOnce(retrySession)
                 } catch (e2) {
                   if (e2?.reason === "expired" || e2?.status === 401) {
-                    return { outcome: "failed", signIn: "expired", message: "会话已过期且自动续期后仍被拒，请重新登录" }
+                    return { outcome: "failed", signIn: "expired", message: "会话已过期且自动续期后仍被上游明确判定未登录，请重新登录" }
                   }
-                  return { outcome: "failed", message: `续期后领取异常：${String(e2?.message || e2).slice(0, 220)}` }
+                  return { outcome: "failed", message: `续期后领取异常：${String(e2?.message || e2).slice(0, 220)}`, signIn: "kept" }
                 }
               } catch (re) {
                 if (re?.reason === "expired" || re?.signIn === "expired") {
-                  return { outcome: "failed", signIn: "expired", message: "会话已过期，自动续期未成功（请重新登录或稍后自动续期）" }
+                  return { outcome: "failed", signIn: "expired", message: "会话与 desktopToken 均已失效（上游明确返回未登录），请重新登录" }
                 }
-                return { outcome: "failed", message: `会话续期暂时失败（保留登录态稍后重试）：${String(re?.message || re).slice(0, 200)}` }
+                return { outcome: "failed", message: `会话续期暂时失败（保留登录态稍后重试）：${String(re?.message || re).slice(0, 200)}`, signIn: "kept" }
               }
             }
-            return { outcome: "failed", signIn: "expired", message: "会话已过期，将自动续期或请重新登录" }
+            return { outcome: "failed", signIn: "kept", message: "会话续期后仍受限（保留登录态稍后重试）" }
           }
-          return { outcome: "failed", message: `SCNet 签到查询异常：${String(e?.message || e).slice(0, 240)}` }
+          return { outcome: "failed", message: `SCNet 签到查询异常：${String(e?.message || e).slice(0, 240)}`, signIn: "kept" }
         }
       }, { timeoutMs: 20000 })
     } catch (e) {
-      return { outcome: "failed", message: `SCNet 签到并发锁等待失败：${String(e?.message || e).slice(0, 200)}` }
+      return { outcome: "failed", message: `SCNet 签到并发锁等待失败：${String(e?.message || e).slice(0, 200)}`, signIn: "kept" }
     }
   }
 
@@ -1172,7 +1555,8 @@ export const SCNetPlugin = async ({ client } = {}) => {
                 const fresh = await refreshSessionCookies(out.session).catch(() => null)
                 const session = fresh?.session || out.session
                 const key = fresh?.key || out.key
-                return sessionToAuthFields(session, key, { uid: out.uid || fresh?.uid, accountId: fresh?.accountId || out.uid || sent.phoneNum, metadata: { baseUrl: BASE } })
+                const desktopToken = out.desktopToken || fresh?.desktopToken || ""
+                return sessionToAuthFields(session, key, { uid: out.uid || fresh?.uid, accountId: fresh?.accountId || out.uid || sent.phoneNum, desktopToken, metadata: { baseUrl: BASE, ...(desktopToken ? { desktopToken } : {}) } })
               } catch (e) {
                 return failedAuth(e)
               }
@@ -1201,7 +1585,7 @@ export const SCNetPlugin = async ({ client } = {}) => {
                 const cookies = await waitForChromeCookies(inst, signal)
                 const session = { jwt: cookies.Token, token: cookies.Token, cookie: cookieHeader(cookies), cookies }
                 const fresh = await refreshSessionCookies(session)
-                return sessionToAuthFields(fresh.session, fresh.key, { uid: fresh.uid, accountId: fresh.accountId || fresh.uid, metadata: { baseUrl: BASE } })
+                return sessionToAuthFields(fresh.session, fresh.key, { uid: fresh.uid, accountId: fresh.accountId || fresh.uid, desktopToken: fresh.desktopToken, metadata: { baseUrl: BASE, ...(fresh.desktopToken ? { desktopToken: fresh.desktopToken } : {}) } })
               } catch (e) {
                 return failedAuth(e)
               } finally {
@@ -1228,7 +1612,7 @@ export const SCNetPlugin = async ({ client } = {}) => {
         try {
           const out = await loginByPassword(username, pwd)
           const cookies = out.session.cookies || {}
-          const res = sessionToAuthFields(out.session, out.key, { uid: out.uid, accountId: username, metadata: { baseUrl: BASE } })
+          const res = sessionToAuthFields(out.session, out.key, { uid: out.uid, accountId: username, desktopToken: out.desktopToken, metadata: { baseUrl: BASE, ...(out.desktopToken ? { desktopToken: out.desktopToken } : {}) } })
           if (!cookies.Token && out.session.jwt) res.session = JSON.stringify({ jwt: out.session.jwt, cookie: out.session.cookie })
           return {
             url: "",
@@ -1288,15 +1672,31 @@ export const SCNetPlugin = async ({ client } = {}) => {
       async models(provider, { auth } = {}) {
         try {
           const cred = await apiKeyForAuth(auth)
-          const meta = clientCatalog()
-          if (!cred?.apiKey) {
-            return Object.keys(meta).length ? Object.fromEntries(Object.keys(meta).map((id) => [id, toModel(id, meta)])) : provider.models
+          const meta = { ...clientCatalog() }
+          // 补充 /acx/llm/api/console/model 的客户端免费模型元数据（如 SCNet-Max priceLabel=free）；
+          // 这些模型与现有 sk- Key 一样走 https://api.scnet.cn/api/llm/v1，无需改 baseURL。
+          try {
+            const session = sessionOf(auth)
+            if (session) Object.assign(meta, await consoleModels(session))
+          } catch { /* 平台目录不可达时忽略 */ }
+          const fallbackMetaModels = (extraIds = []) => {
+            const ids = [...new Set([...extraIds, ...Object.keys(STATIC_CATALOG), "SCNet-Max"])]
+            return Object.fromEntries(ids.map((id) => {
+              const sm = STATIC_CATALOG[id]
+              const base = sm ? { name: sm.name, context: sm.limit.context, output: sm.limit.output, reasoning: sm.reasoning, tool_call: sm.tool_call, input: sm.modalities.input } : {}
+              return [id, toModel(id, { ...meta, [id]: { ...base, ...(meta[id] || {}) } })]
+            }))
           }
-          let ids = await platformModels(cred.baseURL || BASE, cred.apiKey)
-          if (!ids.length) return provider.models
-          ids = selectedIds(ids)
-          const out = {}
-          for (const id of ids) out[id] = toModel(id, meta)
+          if (!cred?.apiKey) {
+            return Object.keys(meta).length ? fallbackMetaModels() : provider.models
+          }
+          let ids = []
+          try { ids = await platformModels(cred.baseURL || BASE, cred.apiKey) } catch { ids = [] }
+          // 若网关 /models 没列出 SCNet-Max 或平台免费模型，但 console 目录有且标记免费/客户端目录有，合并进来
+          const extraFree = Object.entries(meta).filter(([, m]) => m?.priceLabel === "free" || m?.isClientFree).map(([id]) => id)
+          const mergedIds = selectedIds([...new Set([...ids, ...(ids.length ? extraFree : []), ...Object.keys(clientCatalog())])])
+          if (!mergedIds.length) return fallbackMetaModels(ids)
+          const out = fallbackMetaModels(mergedIds)
           return out
         } catch {
           const meta = clientCatalog()
@@ -1329,30 +1729,16 @@ export const SCNetPlugin = async ({ client } = {}) => {
 
       async refresh(stored) {
         if (!stored || typeof stored !== "object") return undefined
-        // 纯 API Key 形态（无 cookies 且 access 是 sk-）：无需 Cookie 续期，直接续期 expires 即可
+        // 纯 API Key 形态（无 cookies、无 desktopToken、无网页会话）：无需 Cookie 续期，直接续期 expires 即可
         const session = sessionOf(stored)
-        const hasCookies = Boolean(session && (session.cookies?.Token || session.cookie))
-        if (!hasCookies) {
+        const hasCookies = Boolean(session && (session.cookies?.Token || session.cookies?.jsessionid || session.cookie || session.token))
+        if (!hasCookies && !desktopTokenOf(stored)) {
           if (stored.type === "api") return undefined
-          if (String(stored.access || "").startsWith("sk-")) {
+          if (String(stored.access || stored.key || "").startsWith("sk-")) {
             return { ...stored, expires: Date.now() + KEY_TTL_MS }
           }
-          throw new AcxError("缺少网页会话 Cookie，无法续期", { reason: "expired" })
         }
-        const fresh = await refreshSessionCookies(session)
-        const out = {
-          ...stored,
-          type: "oauth",
-          access: fresh.key,
-          refresh: "",
-          expires: Date.now() + KEY_TTL_MS,
-          cookies: fresh.cookies,
-          session: JSON.stringify({ jwt: fresh.cookies.Token || "", cookie: fresh.session.cookie }),
-          ...(fresh.uid ? { uid: fresh.uid } : {}),
-          accountId: fresh.accountId || stored.accountId || fresh.uid,
-          metadata: { ...(stored.metadata || {}), baseUrl: fresh.baseUrl || BASE },
-        }
-        return out
+        return refreshAuthSmart(stored)
       },
 
       async usage(getAuth) {
@@ -1360,10 +1746,21 @@ export const SCNetPlugin = async ({ client } = {}) => {
         try {
           auth = typeof getAuth === "function" ? await getAuth() : getAuth
         } catch (e) {
-          return { error: `读取登录态失败：${e?.message || e}`, windows: [] }
+          return { error: `读取登录态失败：${e?.message || e}`, windows: [], signIn: "kept" }
         }
         const session = sessionOf(auth)
         if (!session || (!session.cookie && !session.token)) {
+          // 没有网页 Cookie 但持有 desktopToken：先换临时会话再查额度
+          const dt = desktopTokenOf(auth)
+          if (dt) {
+            try {
+              const fresh = await loginByDesktopToken(dt, auth?.cookies)
+              return await queryUsage(fresh.session, auth)
+            } catch (e) {
+              if (e?.reason === "expired") return { error: "登录凭证已过期（上游明确返回未登录），请重新登录", windows: [], signIn: "expired" }
+              return { error: `读取额度暂时失败：${e?.message || e}`, windows: [], signIn: "kept" }
+            }
+          }
           return { error: "纯 API Key 无网页会话，无法查询额度明细（可使用「一键导入本机 SCNet 会话」）", windows: [], signIn: "kept" }
         }
         try {
@@ -1371,14 +1768,16 @@ export const SCNetPlugin = async ({ client } = {}) => {
         } catch (e) {
           if (e?.reason === "expired" || e?.signIn === "expired" || e?.status === 401) {
             try {
-              const fresh = await refreshSessionCookies(session)
-              const u = await queryUsage(fresh.session, auth)
+              const refreshed = await refreshAuthSmart(auth)
+              const retrySession = sessionOf(refreshed) || session
+              const u = await queryUsage(retrySession, { ...auth, ...(refreshed || {}) })
               return { ...u, signIn: "kept" }
             } catch (e2) {
-              if (e2?.reason === "expired" || e2?.signIn === "expired") {
-                return { error: "会话已过期，自动续期未成功", windows: [], signIn: "expired" }
+              // 只有原会话与自动续期后的会话都被上游明确判定未登录/过期才报 expired
+              if (e?.reason === "expired" && e2?.reason === "expired") {
+                return { error: "登录会话已过期且自动续期未成功，请重新登录", windows: [], signIn: "expired" }
               }
-              return { error: `读取额度失败：${e2?.message || e2}`, windows: [], signIn: "kept" }
+              return { error: `读取额度暂时失败（已保留登录态）：${String(e2?.message || e2).slice(0, 180)}`, windows: [], signIn: "kept" }
             }
           }
           return { error: `读取额度失败：${e?.message || e}`, windows: [], signIn: "kept" }
@@ -1407,6 +1806,9 @@ export const _internal = {
   importLocalSession,
   apiKeyForAuth,
   refreshSessionCookies,
+  loginByDesktopToken,
+  isDesktopToken,
+  extractDesktopTokenFromLogin,
   parseRedeemStatusData,
   parseCookieInput,
   findChromeExe,

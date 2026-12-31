@@ -1,6 +1,6 @@
 {
   "name": "magpie-plugin-scnet",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "SCNet 超算互联网合并增强包：统一 provider id=scnet，兼容 OAuth sk- / cookies 会话，支持短信/独立 Chrome/RSA 密码登录、一键导入本机会话、refresh 续期、usage 额度进度条与每日福利防假成功签到",
   "type": "module",
   "main": "./index.mjs",

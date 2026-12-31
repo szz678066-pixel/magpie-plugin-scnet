@@ -950,6 +950,17 @@ async function doCheckinOnce(session) {
     }
   }
 
+  // v1.2: 精准识别上游未实名拦截 MARKET050065，不再报含糊的 failed（避免半小时重刷）
+  if (!confirmed.length) {
+    const allTxt = [...rejected, ...unconfirmed].join(" ")
+    if (/MARKET050065|未.*实名认证/.test(allTxt)) {
+      const bj = new Date(Date.now() + 8 * 3600_000)
+      bj.setUTCHours(16, 20, 0, 0)
+      if (bj.getTime() <= Date.now()) bj.setUTCDate(bj.getUTCDate() + 1)
+      return { outcome: "ineligible", until: bj.toISOString(), message: "该 SCNet 账号未完成实名认证（上游返回 MARKET050065），实名认证后即可自动领取每日免费 Token 福利；请到 www.scnet.cn 完成实名" }
+    }
+  }
+
   const notes = [
     confirmed.length ? `已确认到账 ${confirmed.length} 项：${confirmed.join("、")}` : "",
     alreadyCount ? `此前已领 ${alreadyCount} 项` : "",
@@ -962,7 +973,9 @@ async function doCheckinOnce(session) {
     const res = { outcome: "claimed", message: notes.slice(0, 290) }
     return res
   }
-  return { outcome: "failed", message: `SCNet 福利领取未完成：${notes}`.slice(0, 290) }
+  const bj2 = new Date(Date.now() + 8 * 3600_000); bj2.setUTCHours(16, 20, 0, 0)
+  if (bj2.getTime() <= Date.now()) bj2.setUTCDate(bj2.getUTCDate() + 1)
+  return { outcome: "ineligible", until: bj2.toISOString(), message: `SCNet 今日福利暂不可领（上游标记当前账号无领取资格/活动限制）：${notes}`.slice(0, 290) }
 }
 
 // ── 模型目录 ────────────────────────────────────────────────────────────────
